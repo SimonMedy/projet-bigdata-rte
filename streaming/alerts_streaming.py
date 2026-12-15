@@ -1,0 +1,94 @@
+import os
+from pyspark.sql import SparkSession
+from pyspark.sql import functions as F
+from pyspark.sql import types as T
+
+KAFKA = os.getenv("KAFKA", "kafka:9092")
+HDFS = os.getenv("HDFS", "hdfs://namenode:9000")
+CHECKPOINTS = os.getenv("CHECKPOINTS", f"{HDFS}/checkpoints/rte")
+
+# seuils d'alerte
+SEUIL_CONSO_VIGILANCE = 70000     # MW, national
+SEUIL_CONSO_ALERTE = 80000
+SEUIL_CO2 = 50                    # g/kWh
+SEUIL_RENOUVELABLE = 15           # % de la production
+SEUIL_ECART_PREVISION = 3         # % entre réalisé et prévision du jour
+
+spark = (SparkSession.builder
+         .appName("rte_alerts_streaming")
+         .config("spark.cores.max", "1")
+         .getOrCreate())
+spark.sparkContext.setLogLevel("WARN")
+
+champs = ["consommation", "prevision_j", "prevision_j1", "nucleaire", "eolien", "solaire", "hydraulique",
+          "bioenergies", "thermique", "gaz", "fioul", "charbon", "pompage", "ech_physiques", "taux_co2"]
+schema = T.StructType(
+    [T.StructField("niveau", T.StringType()),
+     T.StructField("zone", T.StringType()),
+     T.StructField("code_region", T.StringType()),
+     T.StructField("date_heure", T.StringType())]
+    + [T.StructField(c, T.DoubleType()) for c in champs])
+
+mesures = (spark.readStream.format("kafka")
+           .option("kafka.bootstrap.servers", KAFKA)
+           .option("subscribe", "rte_realtime")
+           .option("startingOffsets", "earliest")
+           .load()
+           .select(F.from_json(F.col("value").cast("string"), schema).alias("m"))
+           .select("m.*")
+           .withColumn("date_heure", F.to_timestamp("date_heure"))
+           .withWatermark("date_heure", "2 hours")
+           .dropDuplicates(["niveau", "zone", "date_heure"]))
+
+renouvelable = F.coalesce(F.col("eolien"), F.lit(0)) + F.coalesce(F.col("solaire"), F.lit(0)) \
+    + F.coalesce(F.col("hydraulique"), F.lit(0)) + F.coalesce(F.col("bioenergies"), F.lit(0))
+production = renouvelable + F.coalesce(F.col("nucleaire"), F.lit(0)) + F.coalesce(F.col("thermique"), F.lit(0))
+
+indicateurs = (mesures
+               .withColumn("production", production)
+               .withColumn("part_renouvelable", F.round(renouvelable / production * 100, 1))
+               .withColumn("part_bas_carbone",
+                           F.round((renouvelable + F.coalesce(F.col("nucleaire"), F.lit(0))) / production * 100, 1))
+               .withColumn("ecart_prevision_pct",
+                           F.round((F.col("consommation") - F.col("prevision_j")) / F.col("prevision_j") * 100, 2))
+               .withColumn("statut_echanges",
+                           F.when(F.col("ech_physiques") > 0, "importateur").otherwise("exportateur"))
+               .withColumn("niveau_conso",
+                           F.when(F.col("niveau") != "national", None)
+                            .when(F.col("consommation") >= SEUIL_CONSO_ALERTE, "alerte")
+                            .when(F.col("consommation") >= SEUIL_CONSO_VIGILANCE, "vigilance")
+                            .otherwise("normal")))
+
+alertes = F.array_compact(F.array(
+    F.when(F.col("niveau_conso") == "alerte", F.lit("pic_consommation")),
+    F.when(F.col("niveau_conso") == "vigilance", F.lit("conso_elevee")),
+    F.when(F.col("taux_co2") > SEUIL_CO2, F.lit("co2_eleve")),
+    F.when((F.col("niveau") == "national") & (F.col("part_renouvelable") < SEUIL_RENOUVELABLE),
+           F.lit("faible_renouvelable")),
+    F.when(F.abs(F.col("ecart_prevision_pct")) > SEUIL_ECART_PREVISION, F.lit("ecart_prevision")),
+))
+
+resultat = (indicateurs
+            .withColumn("alertes", alertes)
+            .withColumn("nb_alertes", F.size("alertes"))
+            .withColumn("jour", F.to_date("date_heure")))
+
+# 1) topic rte_alerts pour le dashboard
+vers_kafka = (resultat
+              .select(F.col("zone").alias("key"), F.to_json(F.struct(*[c for c in resultat.columns if c != "jour"])).alias("value"))
+              .writeStream.format("kafka")
+              .option("kafka.bootstrap.servers", KAFKA)
+              .option("topic", "rte_alerts")
+              .option("checkpointLocation", f"{CHECKPOINTS}/kafka")
+              .start())
+
+# 2) historique temps réel dans HDFS (couche silver)
+vers_hdfs = (resultat.writeStream
+             .format("json")
+             .partitionBy("niveau", "jour")
+             .option("path", f"{HDFS}/silver/rte/realtime")
+             .option("checkpointLocation", f"{CHECKPOINTS}/hdfs")
+             .trigger(processingTime="1 minute")
+             .start())
+
+spark.streams.awaitAnyTermination()
