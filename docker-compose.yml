@@ -96,6 +96,7 @@ services:
   data-init:
     <<: *spark
     container_name: rte-data-init
+    user: root                               # le dossier ./data monté appartient à root sous Linux
     healthcheck:
       disable: true
     depends_on:
@@ -106,6 +107,43 @@ services:
       - ./docker/init.sh:/init.sh:ro
     command: ["bash", "/init.sh"]
     restart: "no"
+
+  producer-rte:
+    <<: *spark
+    container_name: rte-producer
+    healthcheck:
+      disable: true
+    depends_on:
+      - kafka
+    command: ["python", "-u", "/home/jovyan/work/streaming/producer_rte.py"]
+    restart: unless-stopped
+
+  streaming-rte:
+    <<: *spark
+    container_name: rte-streaming
+    healthcheck:
+      disable: true
+    depends_on:
+      - kafka
+      - namenode
+      - spark-master
+    command: ["spark-submit", "--master", "spark://spark-master:7077",
+              "/home/jovyan/work/streaming/alerts_streaming.py"]
+    restart: unless-stopped
+
+  dashboard:
+    build: ./dashboard
+    container_name: rte-dashboard
+    depends_on:
+      - kafka
+      - namenode
+    environment:
+      KAFKA: kafka:9092
+      WEBHDFS: http://namenode:9870
+      GOLD: /gold/rte
+    ports:
+      - "8501:8501"
+    restart: unless-stopped
 
 volumes:
   rte_hadoop_namenode:
