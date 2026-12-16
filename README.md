@@ -12,8 +12,3 @@ Analyse du réseau électrique français à partir des données open data RTE (O
 - `batch/` : jobs Spark batch (Bronze -> Gold)
 - `streaming/` : producteur Kafka temps réel + Spark Streaming
 - `dashboard/` : interface web de visualisation
-
-## Branches
-
-- `medy` : infra Docker, `init.sh` (téléchargement >= 2 Go -> HDFS), jobs Spark batch
-- `nassim` : producteur Kafka temps réel, Spark Streaming, dashboard
