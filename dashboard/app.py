@@ -1,65 +1,18 @@
-import io
-import json
-import os
-import pandas as pd
+"""Dashboard RTE éCO2mix : temps réel (Kafka) et historique (tables gold produites par Spark)."""
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
-from hdfs import InsecureClient
-from kafka import KafkaConsumer
 
-KAFKA = os.getenv("KAFKA", "kafka:9092")
-WEBHDFS = os.getenv("WEBHDFS", "http://namenode:9870")
-GOLD = os.getenv("GOLD", "/gold/rte")
+from sources import GOLD, lire_alertes, lire_gold, lister_gold, table_gold
 
 FILIERES = ["nucleaire", "hydraulique", "eolien", "solaire", "bioenergies", "thermique"]
 COULEURS = {"nucleaire": "#f2c037", "hydraulique": "#2b7bba", "eolien": "#7fc8a9", "solaire": "#f28e2b",
             "bioenergies": "#59a14f", "thermique": "#8c8c8c"}
+PAYS = {"angleterre_mw": "Angleterre", "espagne_mw": "Espagne", "italie_mw": "Italie",
+        "suisse_mw": "Suisse", "allemagne_belgique_mw": "Allemagne-Belgique"}
 
 st.set_page_config(page_title="RTE éCO2mix - Big Data", layout="wide")
 st.title("⚡ Réseau électrique français : RTE éCO2mix")
-
-
-@st.cache_data(ttl=30)
-def lire_alertes():
-    consumer = KafkaConsumer("rte_alerts", bootstrap_servers=KAFKA, auto_offset_reset="earliest",
-                             enable_auto_commit=False, consumer_timeout_ms=3000)
-    lignes = [json.loads(m.value) for m in consumer]
-    consumer.close()
-    if not lignes:
-        return pd.DataFrame()
-    df = pd.DataFrame(lignes)
-    df["date_heure"] = pd.to_datetime(df["date_heure"])
-    return df.drop_duplicates(["niveau", "zone", "date_heure"]).sort_values("date_heure")
-
-
-@st.cache_data(ttl=300)
-def lister_gold():
-    client = InsecureClient(WEBHDFS, user="root")
-    if not client.status(GOLD, strict=False):
-        return {}
-    jeux = {}
-    for dossier, _, fichiers in client.walk(GOLD):
-        donnees = [f for f in fichiers if f.endswith((".json", ".csv", ".parquet")) and not f.startswith(("_", "."))]
-        if donnees:
-            jeux[dossier.replace(GOLD + "/", "")] = [f"{dossier}/{f}" for f in donnees]
-    return jeux
-
-
-@st.cache_data(ttl=300)
-def lire_gold(fichiers):
-    client = InsecureClient(WEBHDFS, user="root")
-    morceaux = []
-    for f in fichiers:
-        with client.read(f) as r:
-            contenu = r.read()
-        if f.endswith(".parquet"):
-            morceaux.append(pd.read_parquet(io.BytesIO(contenu)))
-        elif f.endswith(".csv"):
-            morceaux.append(pd.read_csv(io.BytesIO(contenu)))
-        elif contenu.strip():
-            morceaux.append(pd.read_json(io.BytesIO(contenu), lines=True))
-    return pd.concat(morceaux, ignore_index=True) if morceaux else pd.DataFrame()
 
 
 def jauge(titre, valeur, maxi, seuils, suffixe=""):
@@ -73,8 +26,7 @@ def jauge(titre, valeur, maxi, seuils, suffixe=""):
     return fig
 
 
-onglet_tr, onglet_regions, onglet_histo = st.tabs(["Temps réel (Kafka)", "Régions", "Historique (Spark batch)"])
-
+# ---------------------------------------------------------------- temps réel
 
 @st.fragment(run_every=60)
 def temps_reel():
@@ -135,6 +87,8 @@ def temps_reel():
                      use_container_width=True, hide_index=True)
 
 
+# ---------------------------------------------------------------- régions
+
 @st.fragment(run_every=60)
 def regions():
     df = lire_alertes()
@@ -166,42 +120,95 @@ def regions():
     st.plotly_chart(fig, use_container_width=True)
 
 
-def historique():
-    try:
-        jeux = lister_gold()
-    except Exception as e:
-        st.warning(f"HDFS inaccessible : {e}")
-        return
-    if not jeux:
-        st.info(f"Aucun résultat dans {GOLD} : lancer les jobs Spark batch.")
-        return
-    nom = st.selectbox("Résultat Spark (couche gold)", sorted(jeux))
-    df = lire_gold(tuple(jeux[nom]))
-    st.caption(f"{len(df)} lignes · {len(jeux[nom])} fichier(s) dans {GOLD}/{nom}")
-    st.dataframe(df.head(500), use_container_width=True, hide_index=True)
+# ---------------------------------------------------------------- historique (gold)
 
+def mix_annuel():
+    df = table_gold("mix_national_annuel")
     if df.empty:
         return
-    colonnes = list(df.columns)
-    numeriques = list(df.select_dtypes("number").columns)
-    if not numeriques:
+    df = df.sort_values("annee")
+    st.subheader("Mix de production national par année")
+    mix = df.melt(id_vars="annee", value_vars=[f"{f}_mw" for f in FILIERES], var_name="filiere", value_name="MW")
+    mix["filiere"] = mix["filiere"].str.replace("_mw", "")
+    fig = px.bar(mix, x="annee", y="MW", color="filiere", color_discrete_map=COULEURS,
+                 labels={"annee": "", "MW": "puissance moyenne (MW)"})
+    st.plotly_chart(fig, use_container_width=True)
+
+    c1, c2 = st.columns(2)
+    fig = px.line(df, x="annee", y=["part_renouvelable_pct", "part_bas_carbone_pct"], markers=True,
+                  title="Part renouvelable / bas carbone (%)", labels={"value": "%", "annee": "", "variable": ""})
+    c1.plotly_chart(fig, use_container_width=True)
+    fig = px.bar(df, x="annee", y="taux_co2_moy", title="Intensité carbone moyenne (g CO2/kWh)",
+                 labels={"annee": "", "taux_co2_moy": "g/kWh"})
+    c2.plotly_chart(fig, use_container_width=True)
+
+
+def mix_mensuel():
+    df = table_gold("mix_national_mensuel")
+    if df.empty:
         return
-    c1, c2, c3, c4 = st.columns(4)
-    x = c1.selectbox("Axe X", colonnes)
-    y = c2.multiselect("Axe Y", numeriques, default=[c for c in numeriques if c != x][:1])
-    couleur = c3.selectbox("Couleur", [None] + colonnes)
-    type_ = c4.selectbox("Graphique", ["ligne", "barres", "aire", "nuage de points"])
-    if not y:
+    df = df.sort_values("annee_mois")
+    st.subheader("Évolution mensuelle")
+    c1, c2 = st.columns(2)
+    fig = px.line(df, x="annee_mois", y="consommation_moy_mw", title="Consommation moyenne (MW)",
+                  labels={"annee_mois": "", "consommation_moy_mw": "MW"})
+    c1.plotly_chart(fig, use_container_width=True)
+    fig = px.line(df, x="annee_mois", y=["eolien_mw", "solaire_mw"], title="Éolien et solaire (MW moyens)",
+                  labels={"annee_mois": "", "value": "MW", "variable": ""})
+    c2.plotly_chart(fig, use_container_width=True)
+
+
+def echanges():
+    df = table_gold("echanges_frontaliers_annuel")
+    if df.empty:
         return
-    trace = {"ligne": px.line, "barres": px.bar, "aire": px.area, "nuage de points": px.scatter}[type_]
-    donnees = df.sort_values(x)
-    if couleur:
-        fig = trace(donnees, x=x, y=y[0], color=couleur)
-    else:
-        fig = trace(donnees, x=x, y=y)
+    st.subheader("Échanges commerciaux aux frontières (MW moyens, < 0 = la France exporte)")
+    ech = df.melt(id_vars="annee", value_vars=list(PAYS), var_name="pays", value_name="MW")
+    ech["pays"] = ech["pays"].map(PAYS)
+    fig = px.bar(ech.sort_values("annee"), x="annee", y="MW", color="pays", barmode="group",
+                 labels={"annee": ""})
     st.plotly_chart(fig, use_container_width=True)
 
 
+def interconnexions():
+    df = table_gold("interconnexions_limitantes")
+    if df.empty:
+        return
+    st.subheader("Interconnexions les plus souvent limitantes (zone CWE)")
+    top = df.sort_values("nb_limitante", ascending=False).head(15).sort_values("nb_limitante")
+    fig = px.bar(top, x="nb_limitante", y="nom_de_la_cnec", orientation="h", color="taux_congestion_pct",
+                 color_continuous_scale="Reds",
+                 labels={"nb_limitante": "nombre d'heures limitantes", "nom_de_la_cnec": "",
+                         "taux_congestion_pct": "% du temps"})
+    fig.update_layout(height=550)
+    st.plotly_chart(fig, use_container_width=True)
+
+
+def explorateur(tables):
+    with st.expander("Explorer une table gold"):
+        nom = st.selectbox("Table", sorted(tables))
+        df = lire_gold(tables[nom])
+        st.caption(f"{len(df)} lignes · {GOLD}/{nom}")
+        st.dataframe(df.head(500), use_container_width=True, hide_index=True)
+
+
+def historique():
+    try:
+        tables = lister_gold()
+    except Exception as e:
+        st.warning(f"HDFS inaccessible : {e}")
+        return
+    if not tables:
+        st.info(f"Aucune table dans {GOLD} : lancer les jobs Spark batch.")
+        return
+    mix_annuel()
+    mix_mensuel()
+    echanges()
+    interconnexions()
+    explorateur(tables)
+
+
+onglet_tr, onglet_regions, onglet_histo = st.tabs(["Temps réel (Kafka)", "Régions", "Historique (Spark batch)"])
 with onglet_tr:
     temps_reel()
 with onglet_regions:
