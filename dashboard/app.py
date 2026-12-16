@@ -3,7 +3,7 @@ import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
 
-from sources import GOLD, lire_alertes, lire_gold, lister_gold, table_gold
+from sources import GOLD, lire_agregats, lire_alertes, lire_gold, lister_gold, table_gold
 
 FILIERES = ["nucleaire", "hydraulique", "eolien", "solaire", "bioenergies", "thermique"]
 COULEURS = {"nucleaire": "#f2c037", "hydraulique": "#2b7bba", "eolien": "#7fc8a9", "solaire": "#f28e2b",
@@ -76,6 +76,20 @@ def temps_reel():
     fig = px.line(nat, x="date_heure", y=["part_renouvelable", "part_bas_carbone"],
                   title="Part renouvelable / bas carbone (%)", labels={"value": "%", "date_heure": "", "variable": ""})
     g4.plotly_chart(fig, use_container_width=True)
+
+    fenetres = lire_agregats()
+    if not fenetres.empty:
+        st.subheader("Moyennes glissantes sur 1 h (Spark Structured Streaming)")
+        f1, f2 = st.columns(2)
+        fig = go.Figure([
+            go.Scatter(x=fenetres["fin"], y=fenetres["conso_max"], name="max sur 1 h", line=dict(dash="dot")),
+            go.Scatter(x=fenetres["fin"], y=fenetres["conso_moy"], name="moyenne sur 1 h"),
+        ])
+        fig.update_layout(title="Consommation (MW)", xaxis_title="fin de fenêtre")
+        f1.plotly_chart(fig, use_container_width=True)
+        fig = px.bar(fenetres, x="fin", y="nb_alertes", title="Alertes par fenêtre d'1 h",
+                     labels={"fin": "fin de fenêtre", "nb_alertes": "alertes"})
+        f2.plotly_chart(fig, use_container_width=True)
 
     st.subheader("Historique des alertes")
     avec = df[df["nb_alertes"] > 0].sort_values("date_heure", ascending=False)

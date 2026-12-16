@@ -35,6 +35,16 @@ def lire_alertes():
     return df.drop_duplicates(["niveau", "zone", "date_heure"]).sort_values("date_heure")
 
 
+def lire_agregats():
+    """Fenêtres glissantes d'1 h calculées par Spark Streaming (topic rte_agregats)."""
+    df = lire_topic("rte_agregats")
+    if df.empty:
+        return df
+    df["debut"] = pd.to_datetime(df["debut"])
+    df["fin"] = pd.to_datetime(df["fin"])
+    return df.drop_duplicates("debut").sort_values("debut")
+
+
 @st.cache_data(ttl=300)
 def lister_gold():
     """Tables gold disponibles : {nom: [fichiers]}. Une table = un dossier écrit par Spark."""
