@@ -2,6 +2,7 @@ import os
 from pyspark.sql import SparkSession
 from pyspark.sql import functions as F
 from pyspark.sql import types as T
+from pyspark.sql.utils import AnalysisException
 
 KAFKA = os.getenv("KAFKA", "kafka:9092")
 HDFS = os.getenv("HDFS", "hdfs://namenode:9000")
@@ -13,12 +14,15 @@ SEUIL_CONSO_ALERTE = 80000
 SEUIL_CO2 = 50                    # g/kWh
 SEUIL_RENOUVELABLE = 15           # % de la production
 SEUIL_ECART_PREVISION = 3         # % entre réalisé et prévision du jour
+SEUIL_ECART_TYPE = 2              # écarts-types par rapport au profil historique
 
 spark = (SparkSession.builder
          .appName("rte_alerts_streaming")
          .config("spark.cores.max", "1")
          # quelques milliers de messages par jour : 4 partitions suffisent (200 par défaut)
          .config("spark.sql.shuffle.partitions", "4")
+         # même fuseau que l'historique RTE (heures locales)
+         .config("spark.sql.session.timeZone", "Europe/Paris")
          .getOrCreate())
 spark.sparkContext.setLogLevel("WARN")
 
@@ -62,6 +66,41 @@ indicateurs = (mesures
                             .when(F.col("consommation") >= SEUIL_CONSO_VIGILANCE, "vigilance")
                             .otherwise("normal")))
 
+# profil historique (job batch/profil_reference.py), lu une fois au démarrage
+try:
+    reference = (spark.read.parquet(f"{HDFS}/gold/rte/profil_reference")
+                 .select("mois", "type_jour", "heure",
+                         F.col("conso_moy").alias("conso_reference"),
+                         F.col("conso_std").alias("conso_reference_std")))
+except AnalysisException:
+    print("profil_reference absent : lancer batch/profil_reference.py puis relancer ce job", flush=True)
+    reference = None
+
+indicateurs = (indicateurs
+               .withColumn("mois", F.month("date_heure"))
+               .withColumn("type_jour", F.when(F.dayofweek("date_heure") == 1, "dimanche")
+                                         .when(F.dayofweek("date_heure") == 7, "samedi")
+                                         .otherwise("semaine"))
+               .withColumn("heure", F.hour("date_heure")))
+
+if reference is not None:
+    # jointure flux / table statique : seules les mesures nationales ont une référence
+    indicateurs = indicateurs.join(F.broadcast(reference), ["mois", "type_jour", "heure"], "left")
+    hors_france = F.col("niveau") != "national"
+    indicateurs = (indicateurs
+                   .withColumn("conso_reference", F.when(hors_france, None).otherwise(F.col("conso_reference")))
+                   .withColumn("conso_reference_std", F.when(hors_france, None).otherwise(F.col("conso_reference_std"))))
+else:
+    indicateurs = (indicateurs
+                   .withColumn("conso_reference", F.lit(None).cast("double"))
+                   .withColumn("conso_reference_std", F.lit(None).cast("double")))
+
+indicateurs = (indicateurs
+               .withColumn("ecart_reference_pct",
+                           F.round((F.col("consommation") - F.col("conso_reference")) / F.col("conso_reference") * 100, 1))
+               .withColumn("score_z",
+                           F.round((F.col("consommation") - F.col("conso_reference")) / F.col("conso_reference_std"), 2)))
+
 alertes = F.array_compact(F.array(
     F.when(F.col("niveau_conso") == "alerte", F.lit("pic_consommation")),
     F.when(F.col("niveau_conso") == "vigilance", F.lit("conso_elevee")),
@@ -69,6 +108,7 @@ alertes = F.array_compact(F.array(
     F.when((F.col("niveau") == "national") & (F.col("part_renouvelable") < SEUIL_RENOUVELABLE),
            F.lit("faible_renouvelable")),
     F.when(F.abs(F.col("ecart_prevision_pct")) > SEUIL_ECART_PREVISION, F.lit("ecart_prevision")),
+    F.when(F.abs(F.col("score_z")) > SEUIL_ECART_TYPE, F.lit("conso_anormale")),
 ))
 
 resultat = (indicateurs

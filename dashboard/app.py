@@ -1,4 +1,5 @@
 """Dashboard RTE éCO2mix : temps réel (Kafka) et historique (tables gold produites par Spark)."""
+import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
@@ -50,6 +51,14 @@ def temps_reel():
     c3.plotly_chart(jauge("Part renouvelable", der["part_renouvelable"], 100,
                           [(0, 15, "#f8d7da"), (15, 100, "#e8f5e9")], " %"), use_container_width=True)
 
+    if pd.notna(der.get("conso_reference")):
+        m1, m2, m3 = st.columns(3)
+        m1.metric("Consommation actuelle", f"{der['consommation']:,.0f} MW".replace(",", " "))
+        m2.metric(f"Normale ({der['type_jour']}, {int(der['heure'])}h, mois {int(der['mois'])})",
+                  f"{der['conso_reference']:,.0f} MW".replace(",", " "))
+        m3.metric("Écart à la normale", f"{der['ecart_reference_pct']:+.1f} %",
+                  f"{der['score_z']:+.2f} écart-type", delta_color="off")
+
     alertes = der.get("alertes") or []
     if alertes:
         st.error("Alertes en cours : " + ", ".join(alertes))
@@ -77,6 +86,23 @@ def temps_reel():
                   title="Part renouvelable / bas carbone (%)", labels={"value": "%", "date_heure": "", "variable": ""})
     g4.plotly_chart(fig, use_container_width=True)
 
+    ref = nat.dropna(subset=["conso_reference"]) if "conso_reference" in nat else nat.iloc[0:0]
+    if not ref.empty:
+        st.subheader("Temps réel vs historique (profil 2021-2025)")
+        haut = ref["conso_reference"] + 2 * ref["conso_reference_std"]
+        bas = ref["conso_reference"] - 2 * ref["conso_reference_std"]
+        fig = go.Figure([
+            go.Scatter(x=ref["date_heure"], y=haut, line=dict(width=0), showlegend=False, hoverinfo="skip"),
+            go.Scatter(x=ref["date_heure"], y=bas, fill="tonexty", fillcolor="rgba(31,78,121,0.15)",
+                       line=dict(width=0), name="normale ± 2 écarts-types"),
+            go.Scatter(x=ref["date_heure"], y=ref["conso_reference"], name="normale",
+                       line=dict(color="#1f4e79", dash="dash")),
+            go.Scatter(x=ref["date_heure"], y=ref["consommation"], name="consommation réelle",
+                       line=dict(color="#d62728")),
+        ])
+        fig.update_layout(yaxis_title="MW", height=400)
+        st.plotly_chart(fig, use_container_width=True)
+
     fenetres = lire_agregats()
     if not fenetres.empty:
         st.subheader("Moyennes glissantes sur 1 h (Spark Structured Streaming)")
@@ -96,8 +122,9 @@ def temps_reel():
     if avec.empty:
         st.write("Aucune alerte sur la période.")
     else:
-        st.dataframe(avec[["date_heure", "zone", "consommation", "taux_co2", "part_renouvelable",
-                           "ecart_prevision_pct", "alertes"]].head(100),
+        colonnes = ["date_heure", "zone", "consommation", "taux_co2", "part_renouvelable",
+                    "ecart_prevision_pct", "ecart_reference_pct", "alertes"]
+        st.dataframe(avec[[c for c in colonnes if c in avec]].head(100),
                      use_container_width=True, hide_index=True)
 
 

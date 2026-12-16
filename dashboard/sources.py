@@ -31,7 +31,7 @@ def lire_alertes():
     df = lire_topic("rte_alerts")
     if df.empty:
         return df
-    df["date_heure"] = pd.to_datetime(df["date_heure"])
+    df["date_heure"] = pd.to_datetime(df["date_heure"], utc=True)
     return df.drop_duplicates(["niveau", "zone", "date_heure"]).sort_values("date_heure")
 
 
@@ -40,8 +40,8 @@ def lire_agregats():
     df = lire_topic("rte_agregats")
     if df.empty:
         return df
-    df["debut"] = pd.to_datetime(df["debut"])
-    df["fin"] = pd.to_datetime(df["fin"])
+    df["debut"] = pd.to_datetime(df["debut"], utc=True)
+    df["fin"] = pd.to_datetime(df["fin"], utc=True)
     return df.drop_duplicates("debut").sort_values("debut")
 
 
