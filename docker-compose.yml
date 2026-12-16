@@ -96,6 +96,7 @@ services:
   data-init:
     <<: *spark
     container_name: rte-data-init
+    user: root                               # le dossier ./data monté appartient à root sous Linux
     healthcheck:
       disable: true
     depends_on:
